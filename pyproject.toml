@@ -14,7 +14,7 @@ maintainers = [
 
 dependencies = [
     "requests>=2.34.2",
-    "cryptography>=3.0.0",
+    "cryptography>=51.0.1",
 ]
 
 [project.entry-points."pretix.plugin"]
