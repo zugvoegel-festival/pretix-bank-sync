@@ -18,6 +18,8 @@ from django.utils.translation import gettext_lazy as _
 from django.views.generic import TemplateView, View, ListView, DeleteView
 from django.db.models import Count, Q
 
+from django_scopes import scope
+
 from pretix.base.models import Organizer, Event
 from pretix.control.permissions import OrganizerPermissionRequiredMixin, EventPermissionRequiredMixin
 from pretix.control.views import PaginationMixin
@@ -653,92 +655,143 @@ class BankSyncSettingsView(OrganizerPermissionRequiredMixin, TemplateView):
         return redirect(settings_url)
 
 
+def _redirect_after_bank_callback(request, organizer, *, prefer_wizard_verify: bool = False):
+    """
+    Send the user somewhere they can open after the unauthenticated bank
+    return. Staff often lose Admin mode during the bank redirect and would get
+    a permission 404 on the organizer Bank Sync pages.
+    """
+    list_url = reverse(
+        'plugins:pretix_bank_sync:connections_list',
+        kwargs={'organizer': organizer.slug},
+    )
+    wizard_url = (
+        f"{reverse('plugins:pretix_bank_sync:bank_setup_wizard', kwargs={'organizer': organizer.slug})}"
+        f"?step=verify"
+    )
+    target = wizard_url if prefer_wizard_verify else list_url
+
+    user = getattr(request, 'user', None)
+    if (
+        user is not None
+        and user.is_authenticated
+        and user.has_organizer_permission(organizer, request=request)
+    ):
+        return redirect(target)
+
+    # Connection was still activated/updated above; do not bounce into a 404.
+    if user is not None and user.is_authenticated:
+        messages.info(
+            request,
+            _(
+                'Open Bank Sync for organizer “%(organizer)s” (enable Admin mode if you are staff).'
+            ) % {'organizer': organizer.slug},
+        )
+        return redirect(reverse('control:index'))
+
+    from django.conf import settings
+    from django.contrib.auth.views import redirect_to_login
+    from django.shortcuts import resolve_url
+
+    return redirect_to_login(
+        target,
+        resolve_url(settings.LOGIN_URL_CONTROL),
+        'next',
+    )
+
+
 class BankSyncCallbackView(View):
     """
     Handle OAuth callback from Enable Banking.
 
-    Intentionally unauthenticated: the bank redirect returns here without a
-    pretix session. Connection is activated by authorization ``code``.
+    Served outside ``/control/`` so pretix PermissionMiddleware does not require
+    an organizer-admin session. Enable Banking redirects the browser here after
+    bank consent; activation is keyed by authorization ``code``. The follow-up
+    redirect into the control panel may still ask the user to log in.
     """
 
     def get(self, request, *args, **kwargs):
-        organizer = get_object_or_404(Organizer, slug=kwargs['organizer'])
-        list_url = reverse(
-            'plugins:pretix_bank_sync:connections_list',
-            kwargs={'organizer': organizer.slug},
-        )
+        with scope(organizer=None):
+            organizer = get_object_or_404(Organizer, slug=kwargs['organizer'])
+
         code = request.GET.get('code', '')
         if not code:
             messages.error(request, _('Invalid callback. Missing authorization code.'))
-            return redirect(list_url)
-
-        connection = BankConnection.objects.filter(
-            organizer=organizer,
-            status=BankConnection.STATUS_PENDING,
-        ).first()
-        if not connection:
-            messages.error(request, _('No pending bank authorization found.'))
-            return redirect(list_url)
+            return _redirect_after_bank_callback(request, organizer)
 
         try:
-            service = _get_eb_service(organizer)
-            session = service.create_session(code)
-        except Exception:
-            logger.exception('Failed to create Enable Banking session after callback')
-            connection.status = BankConnection.STATUS_ERROR
-            connection.last_error = 'Failed to create bank session'
-            connection.last_error_at = now()
-            connection.save(update_fields=['status', 'last_error', 'last_error_at'])
-            messages.error(request, _('Failed to create bank session. Please try again.'))
-            return redirect(list_url)
+            with scope(organizer=organizer):
+                connection = BankConnection.objects.filter(
+                    organizer=organizer,
+                    status=BankConnection.STATUS_PENDING,
+                ).first()
+                if not connection:
+                    messages.error(request, _('No pending bank authorization found.'))
+                    return _redirect_after_bank_callback(request, organizer)
 
-        connection.session_id = session.get('session_id', '')
-        connection.status = BankConnection.STATUS_ACTIVE
-        connection.auth_link = ''
-        connection.last_error = ''
-        connection.rate_limited_until = None
+                try:
+                    service = _get_eb_service(organizer)
+                    session = service.create_session(code)
+                except Exception:
+                    logger.exception('Failed to create Enable Banking session after callback')
+                    connection.status = BankConnection.STATUS_ERROR
+                    connection.last_error = 'Failed to create bank session'
+                    connection.last_error_at = now()
+                    connection.save(update_fields=['status', 'last_error', 'last_error_at'])
+                    messages.error(request, _('Failed to create bank session. Please try again.'))
+                    return _redirect_after_bank_callback(request, organizer)
 
-        valid_until_str = (session.get('access') or {}).get('valid_until')
-        if valid_until_str:
-            connection.consent_expires_at = parse_datetime(valid_until_str) or (
-                now() + timedelta(days=90)
-            )
-        else:
-            connection.consent_expires_at = now() + timedelta(days=90)
+                connection.session_id = session.get('session_id', '')
+                connection.status = BankConnection.STATUS_ACTIVE
+                connection.auth_link = ''
+                connection.last_error = ''
+                connection.rate_limited_until = None
 
-        account_uids = []
-        for acct in session.get('accounts', []):
-            uid = acct.get('uid', '')
-            iban = (acct.get('account_id') or {}).get('iban') or ''
-            if not uid:
-                continue
-            # Skip accounts without IBAN (EB issue #3) but keep those with uid
-            BankAccount.objects.update_or_create(
-                connection=connection,
-                account_uid=uid,
-                defaults={
-                    'account_name': ' – '.join(
-                        filter(None, [acct.get('name', ''), acct.get('details', '')])
-                    ),
-                    'iban': iban,
-                    'currency': acct.get('currency', 'EUR') or 'EUR',
-                    'is_active': bool(iban),
-                },
-            )
-            account_uids.append(uid)
+                valid_until_str = (session.get('access') or {}).get('valid_until')
+                if valid_until_str:
+                    connection.consent_expires_at = parse_datetime(valid_until_str) or (
+                        now() + timedelta(days=90)
+                    )
+                else:
+                    connection.consent_expires_at = now() + timedelta(days=90)
 
-        connection.account_ids = account_uids
-        connection.save(update_fields=[
-            'session_id', 'status', 'auth_link', 'last_error', 'rate_limited_until',
-            'consent_expires_at', 'account_ids',
-        ])
+                account_uids = []
+                for acct in session.get('accounts', []):
+                    uid = acct.get('uid', '')
+                    iban = (acct.get('account_id') or {}).get('iban') or ''
+                    if not uid:
+                        continue
+                    # Skip accounts without IBAN (EB issue #3) but keep those with uid
+                    BankAccount.objects.update_or_create(
+                        connection=connection,
+                        account_uid=uid,
+                        defaults={
+                            'account_name': ' – '.join(
+                                filter(None, [acct.get('name', ''), acct.get('details', '')])
+                            ),
+                            'iban': iban,
+                            'currency': acct.get('currency', 'EUR') or 'EUR',
+                            'is_active': bool(iban),
+                        },
+                    )
+                    account_uids.append(uid)
 
-        request.session.pop('eb_auth_link', None)
-        request.session.pop('eb_selected_aspsp', None)
-        messages.success(request, _('Bank account connected successfully!'))
-        return redirect(
-            f"{reverse('plugins:pretix_bank_sync:bank_setup_wizard', kwargs={'organizer': organizer.slug})}?step=verify"
-        )
+                connection.account_ids = account_uids
+                connection.save(update_fields=[
+                    'session_id', 'status', 'auth_link', 'last_error', 'rate_limited_until',
+                    'consent_expires_at', 'account_ids',
+                ])
+
+                request.session.pop('eb_auth_link', None)
+                request.session.pop('eb_selected_aspsp', None)
+                messages.success(request, _('Bank account connected successfully!'))
+                return _redirect_after_bank_callback(
+                    request, organizer, prefer_wizard_verify=True
+                )
+        except Exception as e:
+            logger.exception("Error processing Enable Banking callback")
+            messages.error(request, _('An error occurred: {}').format(str(e)))
+            return _redirect_after_bank_callback(request, organizer)
 
 
 class BankSyncFetchTransactionsView(OrganizerPermissionRequiredMixin, View):

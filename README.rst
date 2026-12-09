@@ -37,7 +37,7 @@ Configuration
 2. Generate an RSA key pair, register the public key, keep the private key (PEM)
 3. Copy your Application ID and private key into the plugin settings / setup wizard
 4. Register the plugin callback URL as the redirect URI, e.g.
-   ``https://your.domain/control/organizer/ORGANIZER/bank-sync/callback``
+   ``https://your.domain/_bank_sync/organizer/ORGANIZER/callback``
 5. Complete the bank authorization wizard and select which accounts to sync
 
 For evaluation / personal use, Enable Banking's restricted production mode

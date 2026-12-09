@@ -75,9 +75,12 @@ Enable Banking provides a mock bank. When connecting **Aachener Bank** (country:
 
 ### Callback fails after bank authorization
 
-- The callback URL must be reachable without requiring a logged-in session
-- Default path: `/control/organizer/<slug>/bank-sync/callback`
+- Preferred callback path: `/_bank_sync/organizer/<slug>/callback`
+- Legacy path `/control/organizer/<slug>/bank-sync/callback` still works (exempt
+  from control permission checks) for authorizations started before the move
 - Must be registered as redirect URI for your Enable Banking application (HTTPS)
+- If bank consent already succeeded but the browser landed on a 404, open:
+  `/_bank_sync/organizer/<slug>/callback?code=<same-code-from-the-404-url>`
 
 ### Migration errors
 
